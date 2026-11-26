@@ -199,35 +199,14 @@ class PyomoSolver(Solver):
                 self._infeasible_model.add_component(f"_var_{constr_name}_plus", plus)
                 self._infeasible_model.add_component(f"_var_{constr_name}_minus", minus)
                 for index in indices:
-                    constr = constrs[index]
-                    lower = constr.lower
-                    upper = constr.upper
-                    if lower is not None and upper is not None:
-                        constr.set_value(
-                            lower <= constr.body + plus[index] - minus[index] <= upper
-                        )
-                    elif lower is not None:
-                        constr.set_value(
-                            lower <= constr.body + plus[index] - minus[index]
-                        )
-                    elif upper is not None:
-                        constr.set_value(
-                            constr.body + plus[index] - minus[index] <= upper
-                        )
+                    _relax_constraint(constrs[index], plus[index] - minus[index])
                     new_obj += plus[index] + minus[index]
             else:
                 plus = pyo.Var(domain=pyo.NonNegativeReals)
                 minus = pyo.Var(domain=pyo.NonNegativeReals)
                 self._infeasible_model.add_component(f"_var_{constr_name}_plus", plus)
                 self._infeasible_model.add_component(f"_var_{constr_name}_minus", minus)
-                lower = constrs.lower
-                upper = constrs.upper
-                if lower is not None and upper is not None:
-                    constrs.set_value(lower <= constrs.body + plus - minus <= upper)
-                elif lower is not None:
-                    constrs.set_value(lower <= constrs.body + plus - minus)
-                elif upper is not None:
-                    constrs.set_value(constrs.body + plus - minus <= upper)
+                _relax_constraint(constrs, plus - minus)
                 new_obj += plus + minus
         sense = 1
         for obj in self._infeasible_model.component_objects(pyo.Objective, active=True):
@@ -378,3 +357,24 @@ class PyomoSolver(Solver):
             var.domain = pyo.NonPositiveReals
         elif var.domain is pyo.Binary:
             var.domain = pyo.Reals
+
+
+def _relax_constraint(constr, slack) -> None:
+    """Rewrite `constr` with `slack` added to its body, keeping its bounds.
+
+    Two-sided rows (equalities and ranges) must not be written as
+    `lower <= expr <= upper`: Python evaluates a chained comparison as
+    `(lower <= expr) and (expr <= upper)`, which asks for the truth value
+    of a Pyomo relational expression and raises.
+    """
+    lower, upper = constr.lower, constr.upper
+    body = constr.body + slack
+    if lower is not None and upper is not None:
+        if constr.equality:
+            constr.set_value(body == lower)
+        else:
+            constr.set_value(pyo.inequality(lower, body, upper))
+    elif lower is not None:
+        constr.set_value(lower <= body)
+    elif upper is not None:
+        constr.set_value(body <= upper)

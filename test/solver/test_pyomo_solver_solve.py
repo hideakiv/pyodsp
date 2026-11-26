@@ -1,4 +1,5 @@
 import pyomo.environ as pyo
+import pytest
 
 from pyodsp.solver.pyomo_solver import PyomoSolver, SolverConfig
 
@@ -110,3 +111,42 @@ def test_get_unbd_ray_raises_when_mod_obj_missing():
 
     with pytest.raises(ValueError, match="_mod_obj"):
         solver.get_unbd_ray()
+
+
+def _infeasible_two_sided(indexed: bool):
+    # an equality and a ranged row, both with lower *and* upper set; these
+    # are what an energy balance or a box constraint in a subproblem look like
+    model = pyo.ConcreteModel()
+    model.x = pyo.Var(domain=pyo.Reals, bounds=(0, 1))
+    model.x.set_value(0.5)
+    model.y = pyo.Var(domain=pyo.Reals, bounds=(0, 1))
+    model.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+    model.obj = pyo.Objective(expr=model.y)
+    if indexed:
+        model.con = pyo.Constraint(
+            [0, 1],
+            rule=lambda m, i: (m.x + m.y == 5) if i == 0
+            else pyo.inequality(4, m.x + m.y, 6),
+        )
+        constrs = [model.con[0], model.con[1]]
+    else:
+        model.eq = pyo.Constraint(expr=model.x + model.y == 5)
+        model.rng = pyo.Constraint(expr=pyo.inequality(4, model.x + model.y, 6))
+        constrs = [model.eq, model.rng]
+    return model, constrs
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_get_dual_ray_with_equality_and_ranged_constraints(indexed):
+    model, constrs = _infeasible_two_sided(indexed)
+    solver = PyomoSolver(model, SolverConfig("appsi_highs"), [model.x])
+    model.x.fix(0.5)
+
+    solver.solve()
+    assert solver.is_infeasible() is True
+
+    ray = solver.get_dual_ray(constrs)
+
+    assert any(value != 0.0 for value in ray)
+    # x + y reaches at most 1.5: 3.5 short of the equality, 2.5 of the range
+    assert solver.get_infeasible_model_objective_value() == pytest.approx(6.0)

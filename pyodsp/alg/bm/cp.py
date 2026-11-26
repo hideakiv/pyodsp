@@ -39,9 +39,12 @@ class CuttingPlaneMethod:
         purgeable: bool = True,
         risk: RiskMeasure | None = None,
         name_prefix: str = "",
+        deduplicate: bool = True,
     ) -> None:
         """
         Args:
+            deduplicate: Whether a cut within BM_CUT_SIM_TOLERANCE of an
+                active one is dropped; see CutsManager.
             name_prefix: Prepended to every private component this adds to
                 `solver.model` (theta, the modified objective, cut
                 constraints, the CVaR auxiliaries). Two masters never share
@@ -57,7 +60,8 @@ class CuttingPlaneMethod:
         # Probabilities per theta, needed to state the tail. Supplied at
         # build time, since a master does not know its children until then.
         self.group_probabilities: list[float] | None = None
-        self.cuts_manager = CutsManager() if purgeable else NonPurgingCutsManager()
+        manager = CutsManager if purgeable else NonPurgingCutsManager
+        self.cuts_manager = manager(deduplicate=deduplicate)
         self.current_solution: list[float] = []
         self.force = force
         self._sign = 1.0 if solver.is_minimize() else -1.0

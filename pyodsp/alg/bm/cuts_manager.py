@@ -19,7 +19,19 @@ class CutInfo:
 
 
 class CutsManager:
-    def __init__(self) -> None:
+    def __init__(self, deduplicate: bool = True) -> None:
+        """
+        Args:
+            deduplicate: Deactivate a new cut that is within
+                BM_CUT_SIM_TOLERANCE of an active one. Right for cuts on a
+                value function, where a near-copy adds nothing. Wrong for
+                rows whose job is to bound an LP at one specific point --
+                BDSC's column-generation master, whose column at the
+                current trial point must stay active even when a column
+                from a nearby earlier trial point is (see
+                BdScAlgLeafPyomo._create_row_generation_master).
+        """
+        self.deduplicate = deduplicate
         self._active_cuts: List[List[CutInfo]] = []
 
         self._num_optimality: List[int] = []
@@ -45,7 +57,7 @@ class CutsManager:
             self._num_feasibility[idx] += 1
         else:
             raise ValueError("Invalid cut type")
-        if self._is_similar(cut_info):
+        if self.deduplicate and self._is_similar(cut_info):
             cut_info.constraint.deactivate()
         else:
             self._active_cuts[idx].append(cut_info)

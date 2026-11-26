@@ -236,13 +236,19 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         Its columns are added as cuts on alpha (the BundleMethod's theta):
         a column (x_k, theta_k, q_k) is alpha <= q_k + beta^T x_k +
         tau*theta_k. They are never aged out — dropping one only loosens
-        the LP and makes column generation find it again. The columns
+        the LP and makes column generation find it again. Nor are they
+        deduplicated: the column at x_hat is what bounds this LP (see
+        get_up_message), and a carried-over column from a trial point a
+        hair away is "similar" by the cut manager's measure while leaving
+        beta free along x_hat - x_old -- the LP is then unbounded. The columns
         carried over from the previous trial point are added here; the
         first column of this one is added by get_up_message, which is
         where y-bar becomes known.
         """
         master = self.mc.create(solution, rho, coef_bound=self.coef_bound)
-        self.cgmp = BundleMethod(master, self.max_iteration, purgeable=False)
+        self.cgmp = BundleMethod(
+            master, self.max_iteration, purgeable=False, deduplicate=False
+        )
         self.cgmp.set_logger(
             node_id=f"{self.idx}_cgmp", depth=self.depth, level=self.level
         )

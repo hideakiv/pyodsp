@@ -27,15 +27,22 @@ class BundleMethod:
         purgeable: bool = True,
         risk=None,
         name_prefix: str = "",
+        deduplicate: bool = True,
     ) -> None:
         """
         Args:
             name_prefix: See CuttingPlaneMethod -- pass one only when this
                 bundle method deliberately shares solver.model with another
                 master, so their private components don't collide.
+            deduplicate: See CutsManager.
         """
         self.cpm = CuttingPlaneMethod(
-            solver, force, purgeable, risk=risk, name_prefix=name_prefix
+            solver,
+            force,
+            purgeable,
+            risk=risk,
+            name_prefix=name_prefix,
+            deduplicate=deduplicate,
         )
 
         self.max_iteration = max_iteration

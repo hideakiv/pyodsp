@@ -66,6 +66,9 @@ class MspBuildContext:
     # sddpsc only: how many earlier stages a leaf's chain replays (None:
     # back to stage 0)
     lookback: int | None = None
+    # sddpsc only: a factory (LatticeNode -> CgspOracle) for each leaf role's
+    # cut-generation subproblem (pyodsp.dec.bdsc.oracle)
+    cgsp_oracle: Any = None
 
 
 @dataclass

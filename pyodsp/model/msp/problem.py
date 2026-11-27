@@ -110,6 +110,15 @@ class MultistageProgram:
             column-generation subproblem replays to know which states are
             reachable, at least 1; None (the default) goes back to stage
             0. Shorter is cheaper per solve and may give weaker cuts.
+        cgsp_oracle: 'sddpsc' only. A factory for user-supplied solvers of
+            the cut-generation subproblem: called once with every LatticeNode
+            after the first stage (each has a leaf role that prices cuts),
+            it returns a pyodsp.dec.bdsc.oracle.CgspOracle for that node,
+            used instead of solving the node's chain model as a MILP. The
+            oracle sees the incoming state in the order of `state_labels`
+            and must honour the contract in pyodsp.dec.bdsc.oracle; the
+            stage builder is still required, and still defines the policy.
+            Under MPI the factory runs on every rank.
     """
 
     def __init__(
@@ -134,11 +143,20 @@ class MultistageProgram:
         mpi: bool = False,
         method: str = "sddp",
         lookback: int | None = None,
+        cgsp_oracle: Callable | None = None,
     ) -> None:
         if method not in ("sddp", "sddpsc"):
             raise ValueError(f"method must be 'sddp' or 'sddpsc', got {method!r}")
         if lookback is not None and method != "sddpsc":
             raise ValueError("lookback only applies to method='sddpsc'")
+        if cgsp_oracle is not None:
+            if method != "sddpsc":
+                raise ValueError("cgsp_oracle only applies to method='sddpsc'")
+            if not callable(cgsp_oracle):
+                raise ValueError(
+                    "cgsp_oracle must be a factory: called with each LatticeNode "
+                    "whose leaf role prices cuts, it returns that node's CgspOracle"
+                )
         self.name = name
         self.is_maximize = _normalize_sense(sense)
         self.solver_config = SolverConfig(
@@ -159,6 +177,7 @@ class MultistageProgram:
         self.mpi = mpi
         self.method = method
         self.lookback = lookback
+        self.cgsp_oracle = cgsp_oracle
 
         self._stage_fn: Callable | None = None
         self._state_names: List[str] | None = None
@@ -319,6 +338,7 @@ class MultistageProgram:
             specs=list(specs or []),
             method=self.method,
             lookback=self.lookback,
+            cgsp_oracle=self.cgsp_oracle,
         )
 
     def build(self) -> MspBuiltProblem:

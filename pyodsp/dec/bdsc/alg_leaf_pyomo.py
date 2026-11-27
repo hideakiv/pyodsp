@@ -22,6 +22,7 @@ from pyodsp.solver.pyomo_utils import update_linear_terms_in_objective
 from ..node._alg import IAlgLeaf
 from ..node._message import NodeIdx
 from .master_creator import MasterCreator
+from .oracle import CgspContext, CgspCut, CgspOracle
 from .message import (
     BdScDnMessage,
     BdScFinalDnMessage,
@@ -42,6 +43,7 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         tolerance: float = BM_ABS_TOLERANCE,
         coef_bound: float | None = None,
         name_prefix: str = "",
+        cgsp_oracle: CgspOracle | None = None,
     ):
         """
         Args:
@@ -62,9 +64,20 @@ class BdScAlgLeafPyomo(IAlgLeaf):
                 another master (e.g. sddpsc's inner nodes, whose root role
                 and leaf role share one model so an incoming state fixed
                 on one side is visible, unfixed, on the other).
+            cgsp_oracle: Optional solver for the cut-generation subproblem
+                and for the recourse at a fixed state, used instead of
+                solving `solver.model` (see pyodsp.dec.bdsc.oracle for the
+                contract). The model is still required: it defines the
+                coupling variables, and policies and MPI replicas use it.
+                'bm' only.
         """
         if cut_master not in ("bm", "pbm"):
             raise ValueError(f"cut_master must be 'bm' or 'pbm', got {cut_master!r}")
+        if cgsp_oracle is not None and cut_master != "bm":
+            raise ValueError(
+                "cgsp_oracle is only supported with cut_master='bm' (row "
+                "generation); the 'pbm' master is kept for comparison only"
+            )
         if not solver.is_minimize():
             raise ValueError(
                 "Benders decomposition with scaled cuts needs a minimize model. PyomoSolver converts a "
@@ -93,6 +106,7 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         self._cgmp_cuts: List[Cut] = []
         self._subobj_bound: float | None = None
         self._final_objective: float | None = None
+        self.cgsp_oracle = cgsp_oracle
 
     def build(self) -> None:
         # this node's own depth: the cgsp and cgmp are its two inner solvers,
@@ -287,6 +301,10 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         """
         solution = message.get_solution()
         assert solution is not None
+        if self.cgsp_oracle is not None:
+            evaluation = self.cgsp_oracle.evaluate(list(solution), self._oracle_context())
+            self._final_objective = evaluation.stage_cost
+            return
         solver = self.cgsp.cpm.solver
         self._fix_variables(solution)
         self._activate_recourse_objective()
@@ -366,7 +384,6 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         cut is valid by construction, and its value is the c sent up.
         """
         start = time.time()
-        solver = self.cgsp.cpm.solver
         x_hat = self._x_hat
         rho = self._rho
 
@@ -378,22 +395,11 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         # repeatedly at the same trial point) -- the previous call's row
         # generation unfixes these at the end, so without this they would
         # solve free here, not at x_hat.
-        self._fix_variables(x_hat)
-        self._activate_recourse_objective()
-        solver.solve()
-        if not solver.is_optimal():
-            raise RuntimeError(
-                f"Scenario {self.idx}: the recourse problem at the master's "
-                "solution did not solve to optimality."
-            )
         # q(y_bar), what the cut and the first column price; and the
         # stage's own cost within it, what a sample path pays here. The two
         # differ only when q carries a cost-to-go estimate, which a sample
         # path must not count as a cost actually incurred.
-        leaf_objective = solver.get_objective_value()
-        stage_objective = solver.get_original_objective_value()
-        self._deactivate_recourse_objective()
-        self._unfix_variables()
+        leaf_objective, stage_objective = self._evaluate_fixed(x_hat)
 
         # (x_hat, rho, y_bar) is in S^phi since rho >= phi(x_hat), and it
         # bounds the CGMP: alpha - beta^T x_hat - rho(1 + tau) <= q(y_bar) - rho
@@ -410,14 +416,7 @@ class BdScAlgLeafPyomo(IAlgLeaf):
             penalty = sum(b * x for b, x in zip(beta, x_hat)) + rho * (1 + tau)
             model_value = alpha - penalty
 
-            self._update_cgsp_objective(beta, tau)
-            self.cgsp.cpm.solve()
-            if not solver.is_optimal():
-                raise RuntimeError(
-                    f"Scenario {self.idx}: the cut-generation subproblem did "
-                    "not solve to optimality."
-                )
-            m = self.cgsp.get_objective_value()
+            m, point = self._price(beta, tau)
             lower = m - penalty
             if best is None or lower > best[0]:
                 best = (lower, m, beta, tau)
@@ -426,12 +425,16 @@ class BdScAlgLeafPyomo(IAlgLeaf):
             if status in (STATUS_MAX_ITERATION, STATUS_TIME_LIMIT):
                 break
 
-            column = self._column(
-                [value(var) for var in self.cgsp.get_vars()],
-                self.cgsp.cpm.get_theta_value(0),
-                self._recourse_value(),
-                m,
-            )
+            if point is None:
+                break  # the oracle has no column to offer: nothing to refine
+            if alpha - point[3] <= self.tolerance:
+                # The new column is not violated by the CGMP's current
+                # iterate, so adding it changes nothing. With an exact CGSP
+                # this cannot happen before the test above (point[3] is m);
+                # with an oracle that returns a looser lower bound it is
+                # what ends the round.
+                break
+            column = self._column(*point)
             status, solution, _ = self.cgmp.run_step([CutList([column])])
         self.step_time.append(time.time() - start)
 
@@ -452,6 +455,103 @@ class BdScAlgLeafPyomo(IAlgLeaf):
         )
         root_objective = self.cgsp.cpm.get_parent_objective_value()
         return BdScUpMessage(cut, c, tau, root_objective + stage_objective)
+
+    # -- the three places the CGSP is solved ----------------------------------
+    # Each solves the leaf's own model unless a cgsp_oracle was given, in
+    # which case it asks the oracle instead (pyodsp.dec.bdsc.oracle).
+
+    def _evaluate_fixed(self, x: List[float]) -> tuple[float, float]:
+        """q at the incoming state x, and the stage's own cost within it."""
+        if self.cgsp_oracle is not None:
+            evaluation = self.cgsp_oracle.evaluate(list(x), self._oracle_context())
+            return evaluation.value, evaluation.stage_cost
+        solver = self.cgsp.cpm.solver
+        # Re-fix even though pass_dn_message already did: that was only
+        # true of the call immediately after it, and a caller is free to
+        # call get_up_message again later without another pass_dn_message
+        # in between (e.g. SDDP's policy simulation re-evaluates a leaf
+        # repeatedly at the same trial point) -- the previous call's row
+        # generation unfixes these at the end, so without this they would
+        # solve free here, not at x_hat.
+        self._fix_variables(x)
+        self._activate_recourse_objective()
+        solver.solve()
+        if not solver.is_optimal():
+            raise RuntimeError(
+                f"Scenario {self.idx}: the recourse problem at the master's "
+                "solution did not solve to optimality."
+            )
+        leaf_objective = solver.get_objective_value()
+        stage_objective = solver.get_original_objective_value()
+        self._deactivate_recourse_objective()
+        self._unfix_variables()
+        return leaf_objective, stage_objective
+
+    def _price(self, beta: List[float], tau: float):
+        """m(beta, tau) -- a valid lower bound on the CGSP -- and the
+        arguments of the next column (x, theta, q, value), or None."""
+        if self.cgsp_oracle is not None:
+            pricing = self.cgsp_oracle.price(list(beta), tau, self._oracle_context())
+            point = pricing.point
+            if point is None:
+                return pricing.lower_bound, None
+            if len(point.x) != len(beta):
+                raise ValueError(
+                    f"Scenario {self.idx}: the CGSP oracle returned a point with "
+                    f"{len(point.x)} coupling values, expected {len(beta)}"
+                )
+            point_value = point.q + sum(b * v for b, v in zip(beta, point.x)) + tau * point.theta
+            if pricing.lower_bound > point_value + DEC_CUT_ABS_TOL * max(1.0, abs(point_value)):
+                raise ValueError(
+                    f"Scenario {self.idx}: the CGSP oracle's lower bound "
+                    f"{pricing.lower_bound} exceeds the value {point_value} of "
+                    "the point it returned; a lower bound cannot"
+                )
+            return pricing.lower_bound, (list(point.x), point.theta, point.q, point_value)
+        solver = self.cgsp.cpm.solver
+        self._update_cgsp_objective(beta, tau)
+        self.cgsp.cpm.solve()
+        if not solver.is_optimal():
+            raise RuntimeError(
+                f"Scenario {self.idx}: the cut-generation subproblem did "
+                "not solve to optimality."
+            )
+        m = self.cgsp.get_objective_value()
+        column = (
+            [value(var) for var in self.cgsp.get_vars()],
+            self.cgsp.cpm.get_theta_value(0),
+            self._recourse_value(),
+            m,
+        )
+        return m, column
+
+    def _oracle_context(self) -> CgspContext:
+        """The cuts that define S^phi right now, for the oracle."""
+        groups = self.cgsp.get_cut_list()
+        if any(not isinstance(cut, OptimalityCut) for group in groups for cut in group):
+            raise ValueError(
+                f"Scenario {self.idx}: the parent holds feasibility cuts, which "
+                "a CGSP oracle cannot be told about; use an oracle only for "
+                "problems with complete recourse"
+            )
+        parent = tuple(
+            CgspCut(coeffs=dict(cut.coeffs), rhs=cut.rhs)
+            for group in groups
+            for cut in group
+        )
+        floor = self._subobj_bound if self._subobj_bound is not None else -BM_DUMMY_BOUND
+        future_cuts, future_floors = self._oracle_future()
+        return CgspContext(
+            parent_cuts=parent,
+            theta_floor=floor,
+            future_cuts=future_cuts,
+            future_floors=future_floors,
+        )
+
+    def _oracle_future(self):
+        """The next stage's cost-to-go for the oracle: none in bdsc
+        (sddpsc's inner-stage leaf overrides this)."""
+        return None, None
 
     def _get_up_message_pbm(self) -> BdScUpMessage:
         start = time.time()

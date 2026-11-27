@@ -318,6 +318,43 @@ stages (at least 1); the default, `None`, goes back to stage 0. A shorter
 lookback is cheaper per solve and still gives a valid bound, but it may be a
 weaker one.
 
+**`cgsp_oracle` replaces the cut-generation MILP with your own solver.** Each
+cut is built by row generation, and every round solves the cut-generation
+subproblem (CGSP): the stage's transition chain with the incoming state free,
+priced by `(beta, tau)`. By default that is the node's chain model, solved as a
+MILP. When the stage has structure that solves it faster -- a dynamic program,
+an enumeration, a decomposition -- pass a factory that returns a
+{class}`~pyodsp.dec.bdsc.oracle.CgspOracle` for each node after the first stage:
+
+```python
+from pyodsp.dec.bdsc.oracle import CgspEvaluation, CgspOracle, CgspPoint, CgspPricing
+
+class MyOracle(CgspOracle):
+    def __init__(self, node):
+        self.node = node                       # its data: node["price"], node.stage, ...
+
+    def evaluate(self, x, context):            # recourse at a fixed incoming state x
+        ...
+        return CgspEvaluation(value=q, stage_cost=stage_cost)
+
+    def price(self, beta, tau, context):       # min q + beta.x + tau*theta over S^phi
+        ...
+        return CgspPricing(lower_bound=m, point=CgspPoint(x=x, theta=theta, q=q))
+
+msp = MultistageProgram(..., method="sddpsc", cgsp_oracle=MyOracle)
+```
+
+`context` carries the cuts that define the subproblem at that moment: the
+parent's cuts and floor on `theta` (`context.theta(x)` evaluates them), and at
+an inner stage the next stage's cost-to-go on the outgoing state
+(`context.theta_future(x_out)`). The contract is about validity: `price` must
+return a valid *lower bound* on the minimum and, optionally, a *feasible* point
+whose value is at least that bound -- an exact oracle gives the cuts the MILP
+would, a looser bound gives valid but weaker ones. The stage builder is still
+required: it defines the coupling variables and the policy. See
+{mod}`pyodsp.dec.bdsc.oracle` for the full contract; the same hook exists on
+`BdScAlgLeafPyomo` and `SddpScAlgLeafPyomo` for runs wired by hand.
+
 **MPI** works as for plain SDDP: `mpi=True` splits the Monte Carlo sample
 across ranks (see {doc}`mpi`).
 

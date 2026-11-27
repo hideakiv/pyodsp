@@ -16,6 +16,7 @@ from pyodsp.alg.params import BM_ABS_TOLERANCE
 from pyodsp.solver.pyomo_solver import PyomoSolver, SolverConfig
 
 from ..bdsc.alg_leaf_pyomo import BdScAlgLeafPyomo
+from ..bdsc.oracle import CgspCut, CgspOracle
 
 __all__ = ["SddpScAlgLeafPyomo"]
 
@@ -69,6 +70,7 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
         coef_bound: float | None = None,
         name_prefix: str = "",
         future_vars: List[ScalarVar] | None = None,
+        cgsp_oracle: CgspOracle | None = None,
     ):
         """
         Args:
@@ -76,6 +78,9 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
                 state x_t, in the same order as the node's root role's
                 coupling_dn list -- the mirrored cuts index into it by
                 position. None for a last-stage leaf, which has no future.
+            cgsp_oracle: See BdScAlgLeafPyomo. At an inner stage the oracle
+                also receives the mirrored next-stage cuts (the future term)
+                in its context.
             Others: see BdScAlgLeafPyomo.
         """
         super().__init__(
@@ -86,12 +91,16 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
             tolerance=tolerance,
             coef_bound=coef_bound,
             name_prefix=name_prefix,
+            cgsp_oracle=cgsp_oracle,
         )
         self.future_vars = list(future_vars) if future_vars is not None else None
         self._future_prefix = f"{name_prefix}_future"
         self._future_theta = None
         self._future_obj = None
         self._future_keys: set | None = None
+        # the mirrored cuts and floors, as the oracle's context reports them
+        self._future_cut_list: List[CutList] = []
+        self._future_floors: List[float] = []
 
     def _future_name(self, suffix: str) -> str:
         return f"{self._future_prefix}{suffix}"
@@ -134,6 +143,8 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
         self._future_theta = getattr(model, self._future_name("_theta"))
         self._add_cut_list()
         self._future_keys = set()
+        self._future_floors = [float(b) for b in bounds]
+        self._future_cut_list = [CutList([]) for _ in bounds]
 
         # The recourse objective, kept beside the original one rather than
         # replacing it: the original still has to report the stage's own
@@ -170,6 +181,7 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
         if incoming == self._future_keys:
             return
         self._future_keys = incoming
+        self._future_cut_list = [CutList(list(group)) for group in cut_list]
         self._cgmp_cuts = []
         if getattr(self, "cgmp", None) is not None:
             # pass_dn_message already built this trial point's cgmp and
@@ -192,6 +204,21 @@ class SddpScAlgLeafPyomo(BdScAlgLeafPyomo):
                     constraints.add(lhs >= cut.rhs)
                 else:
                     raise TypeError(f"Unknown cut type {type(cut).__name__}")
+
+    def _oracle_future(self):
+        """The mirrored next-stage cuts and their floors (see set_future_cuts)."""
+        if not self.has_future():
+            return None, None
+        if any(not isinstance(cut, OptimalityCut) for group in self._future_cut_list for cut in group):
+            raise ValueError(
+                f"Scenario {self.idx}: the future term holds feasibility cuts, "
+                "which a CGSP oracle cannot be told about"
+            )
+        groups = tuple(
+            tuple(CgspCut(coeffs=dict(cut.coeffs), rhs=cut.rhs) for cut in group)
+            for group in self._future_cut_list
+        )
+        return groups, tuple(self._future_floors)
 
     def pass_dn_message(self, message) -> None:
         # whose trial point this is, echoed on the reply -- see

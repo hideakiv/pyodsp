@@ -98,6 +98,10 @@ solver of its own.
    :members:
    :member-order: bysource
 
+.. automodule:: pyodsp.dec.bdsc.oracle
+   :members:
+   :member-order: bysource
+
 .. automodule:: pyodsp.dec.bdsc.master_creator
    :members:
    :member-order: bysource

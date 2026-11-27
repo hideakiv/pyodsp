@@ -113,7 +113,9 @@ def _make_leaf(ctx: MspBuildContext, node: LatticeNode, built: MspBuiltProblem):
     built.subproblems[node.idx] = subproblem
     leaf = DecNodeLeaf(
         node.idx,
-        SddpScAlgLeafPyomo(subproblem, ctx.solver_config),
+        SddpScAlgLeafPyomo(
+            subproblem, ctx.solver_config, cgsp_oracle=_oracle_for(ctx, node)
+        ),
         log_level_leaf=ctx.log_level,
     )
     leaf.set_bound(ctx.stage_bound)
@@ -128,7 +130,10 @@ def _make_inner(ctx: MspBuildContext, node: LatticeNode, built: MspBuiltProblem)
     chain, coupling_up, future_vars = _build_chain_model(ctx, node)
     subproblem = PyomoSolver(chain, ctx.solver_config, coupling_up)
     alg_leaf = SddpScAlgLeafPyomo(
-        subproblem, ctx.solver_config, future_vars=future_vars
+        subproblem,
+        ctx.solver_config,
+        future_vars=future_vars,
+        cgsp_oracle=_oracle_for(ctx, node),
     )
 
     built.models[node.idx] = own
@@ -145,6 +150,11 @@ def _make_inner(ctx: MspBuildContext, node: LatticeNode, built: MspBuiltProblem)
     )
     inner.set_bound(ctx.stage_bound)
     return inner
+
+
+def _oracle_for(ctx: MspBuildContext, node: LatticeNode):
+    """The user's CGSP oracle for this node's leaf role, if any."""
+    return None if ctx.cgsp_oracle is None else ctx.cgsp_oracle(node)
 
 
 def _add_received_params(block, specs: Sequence[StateSpec]) -> List[Any]:

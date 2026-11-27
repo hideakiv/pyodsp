@@ -501,7 +501,9 @@ class BdScAlgLeafPyomo(IAlgLeaf):
                     f"{len(point.x)} coupling values, expected {len(beta)}"
                 )
             point_value = point.q + sum(b * v for b, v in zip(beta, point.x)) + tau * point.theta
-            if pricing.lower_bound > point_value + DEC_CUT_ABS_TOL * max(1.0, abs(point_value)):
+            # an oracle computes both in floating point, typically from an LP,
+            # so allow the solver-level tolerance, relative to the value
+            if pricing.lower_bound > point_value + BM_ABS_TOLERANCE * max(1.0, abs(point_value)):
                 raise ValueError(
                     f"Scenario {self.idx}: the CGSP oracle's lower bound "
                     f"{pricing.lower_bound} exceeds the value {point_value} of "
